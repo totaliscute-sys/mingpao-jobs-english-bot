@@ -4,52 +4,85 @@ Ming Pao Job Scraper for Primary English Teacher Positions
 Scrapes job listings and sends top 3 matches via Telegram
 """
 
-import requests
-from requests.packages.urllib3.exceptions import InsecureRequestWarning
-import urllib3
-from bs4 import BeautifulSoup
-import re
 import json
 import os
-from datetime import datetime, timedelta
+import re
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta, timezone
+
+import requests
+import urllib3
+from bs4 import BeautifulSoup
+from requests.packages.urllib3.exceptions import InsecureRequestWarning
+
+# Stream stdout line-by-line so GitHub Actions logs appear in real time
+if hasattr(sys.stdout, 'reconfigure'):
+    sys.stdout.reconfigure(line_buffering=True)
 
 # Suppress SSL warnings
 urllib3.disable_warnings(InsecureRequestWarning)
 
-# File to track sent jobs
+# Hong Kong Timezone (UTC+8)
+HKT = timezone(timedelta(hours=8))
+
+# File to track sent jobs (ordered list, capped to avoid unbounded growth)
 SENT_JOBS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'mingpao_sent_jobs.json')
+MAX_SENT_JOBS = 1000
 
 # Cache file for school district lookups
 SCHOOL_DISTRICT_CACHE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'school_district_cache.json')
 
-# Guard file recording the last date (HKT) a message was sent, so that multiple
-# redundant scheduled runs in one day result in at most ONE Telegram message.
+# Guard file recording the last date (HKT) a message was sent, plus outage-alert
+# state so redundant scheduled runs send at most ONE message/alert.
 LAST_RUN_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'last_run.json')
+
+
+def hkt_now():
+    """Return current naive datetime in Hong Kong time (UTC+8) for consistent date comparison."""
+    return datetime.now(HKT).replace(tzinfo=None)
 
 
 def hkt_today():
     """Return today's date string in Hong Kong time (UTC+8)."""
-    return (datetime.utcnow() + timedelta(hours=8)).strftime('%Y-%m-%d')
+    return datetime.now(HKT).strftime('%Y-%m-%d')
 
 
-def already_sent_today():
+def load_run_state():
+    """Load run state dict from last_run.json."""
     try:
         if os.path.exists(LAST_RUN_FILE):
             with open(LAST_RUN_FILE, 'r', encoding='utf-8') as f:
-                return json.load(f).get('last_sent_date') == hkt_today()
+                data = json.load(f)
+                if isinstance(data, dict):
+                    return data
     except Exception:
         pass
-    return False
+    return {}
+
+
+def save_run_state(state):
+    """Persist run state dict to last_run.json."""
+    try:
+        with open(LAST_RUN_FILE, 'w', encoding='utf-8') as f:
+            json.dump(state, f, ensure_ascii=False, indent=2)
+            f.write('\n')
+    except Exception as e:
+        print(f"   寫入 last_run 失敗: {e}")
+
+
+def already_sent_today():
+    return load_run_state().get('last_sent_date') == hkt_today()
 
 
 def mark_sent_today():
-    try:
-        with open(LAST_RUN_FILE, 'w', encoding='utf-8') as f:
-            json.dump({'last_sent_date': hkt_today()}, f)
-    except Exception as e:
-        print(f"   寫入 last_run 失敗: {e}")
+    state = load_run_state()
+    state['last_sent_date'] = hkt_today()
+    state['outage_alerted'] = False
+    state.pop('last_error', None)
+    state.pop('last_error_date', None)
+    save_run_state(state)
 
 # HK Districts list for matching
 HK_DISTRICTS = [
@@ -184,33 +217,132 @@ SCHOOL_DISTRICT_LOOKUP = {
     # 中西區
     "ST. STEPHEN'S": "中西區",
     "聖士提反": "中西區",
-    # 葵青區
-    "SAM SHUI NATIVES": "葵青區",
-    "三水同鄉會禤景榮": "葵青區",
-    "禤景榮": "葵青區",
+    # 大埔區
+    "SAM SHUI NATIVES ASSOCIATION SCHOOL HUEN KING WING": "大埔區",
+    "三水同鄉會禤景榮": "大埔區",
+    "禤景榮": "大埔區",
+    "教育大學賽馬會小學": "大埔區",
     # 深水埗區
     "ST. FRANCIS OF ASSISI'S": "深水埗區",
     "聖方濟各英文小學": "深水埗區",
+    "美孚": "深水埗區",
+    "荔枝角": "深水埗區",
     # 九龍城區
     "DIOCESAN PREPARATORY": "九龍城區",
     "拔萃小學": "九龍城區",
+    "DIOCESAN BOYS'": "九龍城區",
+    "拔萃男書院附屬小學": "九龍城區",
     "LA SALLE PRIMARY": "九龍城區",
     "喇沙小學": "九龍城區",
     "MARYKNOLL CONVENT": "九龍城區",
     "瑪利諾修院": "九龍城區",
     "HOLY FAMILY CANOSSIAN": "九龍城區",
     "嘉諾撒聖家": "九龍城區",
+    "九龍塘": "九龍城區",
+    "紅磡": "九龍城區",
+    "黃埔": "九龍城區",
+    "灣仔堂基道小學": "九龍城區",
+    # 油尖旺區
+    "DIOCESAN GIRLS'": "油尖旺區",
+    "拔萃女小學": "油尖旺區",
     # 沙田區
     "BAPTIST LUI MING CHOI": "沙田區",
     "浸信會呂明才": "沙田區",
+    "烏溪沙": "沙田區",
+    "大水坑": "沙田區",
     # 觀塘區
     "LING LIANG CHURCH M H LAU": "觀塘區",
     "靈糧堂劉梅軒": "觀塘區",
+    "佐敦谷": "觀塘區",
+    "坪石": "觀塘區",
+    # 西貢區
+    "調景嶺": "西貢區",
+    "坑口": "西貢區",
+    "寶琳": "西貢區",
+    "康城": "西貢區",
+    # 元朗區
+    "十八鄉": "元朗區",
+    "朗屏": "元朗區",
+    "洪水橋": "元朗區",
+    "錦田": "元朗區",
+    # 荃灣區
+    "深井": "荃灣區",
+    # 葵青區
+    "石籬": "葵青區",
+    "葵盛": "葵青區",
+    "祖堯": "葵青區",
+    "麗瑤": "葵青區",
     # 離島區
     "LING LIANG CHURCH SAU TAK": "離島區",
     "靈糧堂秀德": "離島區",
+    "愉景灣": "離島區",
+    "長洲": "離島區",
+    "梅窩": "離島區",
     # 東區
     "QUARRY BAY SCHOOL": "東區",
+    "鰂魚涌": "東區",
+    "太古": "東區",
+    "康山": "東區",
+    "北角": "東區",
+    "炮台山": "東區",
+    "杏花邨": "東區",
+    # 灣仔區
+    "銅鑼灣": "灣仔區",
+    "跑馬地": "灣仔區",
+    "大坑": "灣仔區",
+    # 中西區
+    "半山": "中西區",
+    "堅尼地城": "中西區",
+    "石塘咀": "中西區",
+    "西營盤": "中西區",
+    # 南區
+    "薄扶林": "南區",
+    "華富": "南區",
+    "置富": "南區",
+    "田灣": "南區",
+    "赤柱": "南區",
+    "黃竹坑": "南區",
+}
+
+# Specific school-name overrides checked BEFORE generic place-name substrings
+# (e.g., "灣仔堂基道小學" is in Kowloon City, not Wan Chai).
+EXACT_SCHOOL_DISTRICT_OVERRIDES = {
+    "灣仔堂基道小學": "九龍城區",
+    "CCC WANCHAI CHURCH KEI TO": "九龍城區",
+    "保良局錦泰小學": "黃大仙區",
+    "PO LEUNG KUK GRANDMONT": "黃大仙區",
+    "香港普通話研習社科技創意小學": "元朗區",
+    "聖伯多祿天主教小學": "南區",
+    "ST. PETER'S CATHOLIC PRIMARY": "南區",
+    "優才書院": "西貢區",
+    "G.T. COLLEGE": "西貢區",
+    "順德聯誼總會梁潔華小學": "西貢區",
+    "聖保羅書院小學": "南區",
+    "ST. PAUL'S COLLEGE PRIMARY": "南區",
+    "聖保羅男女中學附屬小學": "南區",
+    "ST. PAUL'S CO-EDUCATIONAL COLLEGE PRIMARY": "南區",
+    "聖公會基福小學": "深水埗區",
+    "中華基督教會協和小學(長沙灣)": "深水埗區",
+    "中華基督教會協和小學": "油尖旺區",
+    "聖公會聖多馬小學": "深水埗區",
+    "東華三院高可寧紀念小學": "葵青區",
+    "東華三院羅裕積小學": "油尖旺區",
+    "華富邨寶血小學": "南區",
+    "寶血小學": "灣仔區",
+    "香港真光中學小學部": "灣仔區",
+    "TRUE LIGHT MIDDLE SCHOOL ( PRIMARY SECTION )": "灣仔區",
+    "保良局陳守仁小學": "油尖旺區",
+    "CAMOES TAN SIU LIN": "油尖旺區",
+    "聖公會聖彼得小學": "中西區",
+    "SKH ST PETER'S": "中西區",
+    "S.K.H. ST. PETER'S": "中西區",
+    "港澳信義會小學": "西貢區",
+    "保良局馮晴紀念小學": "西貢區",
+    "中華基督教會基真小學": "葵青區",
+    "聖公會何澤芸小學": "葵青區",
+    "郭怡雅神父紀念學校": "葵青區",
+    "香港扶幼會盛德中心學校": "觀塘區",
+    "聖家學校": "九龍城區",
 }
 
 
@@ -226,124 +358,83 @@ def load_district_cache():
 
 
 def save_district_cache(cache):
-    """Save school district cache to file"""
+    """Save school district cache to file (sorted keys for clean diffs)."""
     try:
         with open(SCHOOL_DISTRICT_CACHE_FILE, 'w', encoding='utf-8') as f:
-            json.dump(cache, f, ensure_ascii=False, indent=2)
+            json.dump(cache, f, ensure_ascii=False, indent=2, sort_keys=True)
+            f.write('\n')
     except Exception as e:
         print(f"   保存地區緩存錯誤: {e}")
 
 
 def search_web_for_district(school_name):
     """
-    Search for school district information using web search.
+    Search for school district information using Tavily API (if configured).
+    Avoids scraping raw HTML menus from school directories (which list all 18
+    districts in navigation bars and previously poisoned the district cache).
     Returns district name or None if not found.
     """
+    tavily_key = os.environ.get('TAVILY_API_KEY')
+    if not tavily_key:
+        return None
+
     try:
-        # Try Tavily API first if available
-        tavily_key = os.environ.get('TAVILY_API_KEY')
-        if tavily_key:
-            search_query = f"{school_name} 地址 香港 地區 district"
-            headers = {'Authorization': f'Bearer {tavily_key}'}
-            payload = {
-                'query': search_query,
-                'max_results': 5,
-                'include_answer': True
-            }
-            
-            resp = requests.post('https://api.tavily.com/search',
-                               headers=headers, json=payload, timeout=15)
-            
-            if resp.status_code == 200:
-                data = resp.json()
-                answer = data.get('answer', '')
-                results = data.get('results', [])
-                
-                # Combine answer and results for district extraction
-                search_text = answer + ' ' + ' '.join([r.get('content', '') for r in results]) + ' ' + ' '.join([r.get('title', '') for r in results])
-                search_text = search_text.upper()
-                
-                # District mapping for English names
-                district_map = {
-                    'CENTRAL AND WESTERN': '中西區',
-                    'CENTRAL & WESTERN': '中西區',
-                    'WAN CHAI': '灣仔區',
-                    'EASTERN': '東區',
-                    'SOUTHERN': '南區',
-                    'YAU TSIM MONG': '油尖旺區',
-                    'SHAM SHUI PO': '深水埗區',
-                    'KOWLOON CITY': '九龍城區',
-                    'WONG TAI SIN': '黃大仙區',
-                    'KWUN TONG': '觀塘區',
-                    'TSUEN WAN': '荃灣區',
-                    'TUEN MUN': '屯門區',
-                    'YUEN LONG': '元朗區',
-                    'NORTH': '北區',
-                    'TAI PO': '大埔區',
-                    'SAI KUNG': '西貢區',
-                    'SHA TIN': '沙田區',
-                    'KWAI TSING': '葵青區',
-                    'ISLANDS': '離島區'
-                }
-                
-                # Check for English district names first (more specific)
-                for eng_name, chinese_name in district_map.items():
-                    if eng_name in search_text:
-                        return chinese_name
-                
-                # Then check for Chinese district names
-                for district in HK_DISTRICTS:
-                    if district in search_text:
-                        return district
-                    # Try without 區 suffix
-                    district_no_suffix = district.replace('區', '')
-                    if district_no_suffix in search_text:
-                        return district
-        
-        # Fallback: Try school info websites
-        from urllib.parse import quote
-        
-        # Try schooland.hk
-        try:
-            schooland_url = f"https://www.schooland.hk/search?search={quote(school_name)}"
-            headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
-            resp = requests.get(schooland_url, headers=headers, timeout=10, verify=False)
-            
-            if resp.status_code == 200:
-                content = resp.text.upper()
-                # Check English district names first
-                for eng_name, chinese_name in district_map.items():
-                    if eng_name in content:
-                        return chinese_name
-                # Then check Chinese
-                for district in HK_DISTRICTS:
-                    if district.upper() in content:
-                        return district
-        except:
-            pass
-        
-        # Try openschool.hk
-        try:
-            openschool_url = f"https://www.openschool.hk/school/primary/{quote(school_name)}"
-            headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
-            resp = requests.get(openschool_url, headers=headers, timeout=10, allow_redirects=True, verify=False)
-            
-            if resp.status_code == 200:
-                content = resp.text.upper()
-                # Check English district names first
-                for eng_name, chinese_name in district_map.items():
-                    if eng_name in content:
-                        return chinese_name
-                # Then check Chinese
-                for district in HK_DISTRICTS:
-                    if district.upper() in content:
-                        return district
-        except:
-            pass
-        
+        search_query = f'"{school_name}" 香港 小學 地址 屬於哪一區 district'
+        headers = {'Authorization': f'Bearer {tavily_key}'}
+        payload = {
+            'query': search_query,
+            'max_results': 3,
+            'include_answer': True,
+        }
+        resp = requests.post(
+            'https://api.tavily.com/search',
+            headers=headers,
+            json=payload,
+            timeout=15,
+        )
+        if resp.status_code != 200:
+            return None
+
+        data = resp.json()
+        answer = data.get('answer', '') or ''
+        snippets = ' '.join(r.get('content', '') for r in data.get('results', []))
+
+        # Explicit English "<Name> District" patterns (avoids matching generic words
+        # like "Central", "Eastern", "North", or "Southern" out of context).
+        eng_district_patterns = [
+            (r'\bcentral\s*(?:and|&)\s*western(?:\s+district)?\b', '中西區'),
+            (r'\bwan\s+chai\s+district\b', '灣仔區'),
+            (r'\beastern\s+district\b', '東區'),
+            (r'\bsouthern\s+district\b', '南區'),
+            (r'\byau\s+tsim\s+mong(?:\s+district)?\b', '油尖旺區'),
+            (r'\bsham\s+shui\s+po(?:\s+district)?\b', '深水埗區'),
+            (r'\bkowloon\s+city\s+district\b', '九龍城區'),
+            (r'\bwong\s+tai\s+sin(?:\s+district)?\b', '黃大仙區'),
+            (r'\bkwun\s+tong\s+district\b', '觀塘區'),
+            (r'\btsuen\s+wan\s+district\b', '荃灣區'),
+            (r'\btuen\s+mun(?:\s+district)?\b', '屯門區'),
+            (r'\byuen\s+long(?:\s+district)?\b', '元朗區'),
+            (r'\bnorth\s+district\b', '北區'),
+            (r'\btai\s+po(?:\s+district)?\b', '大埔區'),
+            (r'\bsai\s+kung(?:\s+district)?\b', '西貢區'),
+            (r'\bsha\s*tin(?:\s+district)?\b', '沙田區'),
+            (r'\bkwai\s+tsing(?:\s+district)?\b', '葵青區'),
+            (r'\bislands\s+district\b', '離島區'),
+        ]
+
+        # Check Tavily's synthesized answer first, then result snippets
+        for text_block in (answer, snippets):
+            if not text_block:
+                continue
+            for district in HK_DISTRICTS:
+                if district in text_block:
+                    return district
+            for pattern, chinese_name in eng_district_patterns:
+                if re.search(pattern, text_block, re.I):
+                    return chinese_name
     except Exception as e:
         print(f"   網上搜尋地區錯誤: {e}")
-    
+
     return None
 
 # Configuration
@@ -355,7 +446,7 @@ BASE_URL = "https://jump.mingpao.com"
 SEARCH_URL = f"{BASE_URL}/job/search/Jobs"
 
 # Keywords
-KEYWORDS = ["english", "英文", "英文科", "English Teacher", "老師", "教師", "老師", "英文教師"]
+KEYWORDS = ["english", "英文", "英文科", "English Teacher", "老師", "教師", "英文教師"]
 
 # --- Performance / search-depth tuning ---
 NUM_PAGES = 12          # listing pages to scan (more = searches further back)
@@ -378,6 +469,9 @@ HEADERS = {
 
 def send_telegram_message(message):
     """Send message via Telegram bot"""
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        print("⚠️ 缺少 TELEGRAM_BOT_TOKEN 或 TELEGRAM_CHAT_ID，跳過發送。")
+        return None
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     payload = {
         'chat_id': TELEGRAM_CHAT_ID,
@@ -393,22 +487,76 @@ def send_telegram_message(message):
         return None
 
 
+def handle_source_outage(reason, dry_run=False):
+    """Record outage details in last_run.json and send a single-shot Telegram
+    alert (only once per outage, reset automatically on the next successful run).
+    """
+    state = load_run_state()
+    state['last_error'] = reason
+    state['last_error_date'] = hkt_today()
+
+    if not dry_run and not state.get('outage_alerted'):
+        alert_msg = (
+            f"<b>⚠️ 明報 JUMP 職位抓取異常</b>\n"
+            f"<i>日期：{hkt_today()}</i>\n\n"
+            f"原因：{escape_html(reason)}\n"
+            f"每日職位推送將暫時停發，系統會繼續按排程檢查，連線恢復後自動恢復發送。"
+            f"（此提醒只發送一次，不會重複刷屏）"
+        )
+        res = send_telegram_message(alert_msg)
+        if res and res.get('ok'):
+            state['outage_alerted'] = True
+            print("📢 已發送單次故障通知至 Telegram（後續重試不會重複發送）。")
+
+    if not dry_run:
+        save_run_state(state)
+
+
+class SourceBlockedError(RuntimeError):
+    """Raised when the source website blocks access (e.g., HTTP 403 / Cloudflare challenge)."""
+
+
+def is_cloudflare_or_forbidden_block(status_code, headers=None, body=''):
+    """Detect non-retriable HTTP 403 / Cloudflare anti-bot challenge responses."""
+    if status_code != 403:
+        return False, None
+    hdrs = {k.lower(): v for k, v in (headers or {}).items()}
+    body_lower = (body or '')[:2000].lower()
+    if (
+        hdrs.get('cf-mitigated', '').lower() == 'challenge'
+        or 'challenges.cloudflare.com' in body_lower
+        or '<title>just a moment...</title>' in body_lower
+    ):
+        return True, 'HTTP 403 (Cloudflare anti-bot challenge)'
+    return True, 'HTTP 403 Forbidden'
+
+
 def fetch_page(url, params=None, attempts=4):
-    """Fetch page with retries and backoff (mingpao rate-limits / drops
-    connections over the VPN, so back off progressively; longer on HTTP 429)."""
+    """Fetch page with retries and backoff for transient errors.
+    Fails fast on HTTP 403 / Cloudflare anti-bot challenges instead of hammering
+    all retries across all pages.
+    """
     for attempt in range(attempts):
         try:
             response = requests.get(url, params=params, headers=HEADERS, timeout=30, verify=False)
+            is_blocked, block_reason = is_cloudflare_or_forbidden_block(
+                response.status_code, response.headers, response.text
+            )
+            if is_blocked:
+                raise SourceBlockedError(f"{block_reason} for url: {response.url}")
             if response.status_code == 429:
                 raise requests.HTTPError("429 Too Many Requests")
             response.raise_for_status()
             return response.text
+        except SourceBlockedError:
+            raise
         except Exception as e:
             print(f"Attempt {attempt + 1} failed: {e}")
-            wait = 3 * (attempt + 1)
-            if '429' in str(e):
-                wait *= 3
-            time.sleep(wait)
+            if attempt + 1 < attempts:
+                wait = 3 * (attempt + 1)
+                if '429' in str(e):
+                    wait *= 3
+                time.sleep(wait)
     return None
 
 
@@ -531,12 +679,26 @@ def matches_keywords(text):
     return False, None
 
 
+# Regex patterns for secondary-only grade/exam markers (safe word boundaries)
+SECONDARY_REGEX = re.compile(
+    r'\b(?:dse|hkdse|sec\.?\s*(?:section|div|division|school)|'
+    r's[1-6]\s*[-–至to]\s*s[1-6]|f\.?[1-6]\s*[-–至to]\s*f\.?[1-6]|form\s*[1-6])\b',
+    re.I,
+)
+
+
 def is_secondary_school(text):
     """Check if text indicates secondary school - used for exclusion"""
     if not text:
         return False
-    secondary_indicators = ['secondary', '中學', 'college', '中學部']
-    return any(ind in text.lower() for ind in secondary_indicators)
+    text_lower = text.lower()
+    secondary_indicators = [
+        'secondary', '中學', 'college', '中學部',
+        '中一', '中二', '中三', '中四', '中五', '中六', '高中', '初中',
+    ]
+    if any(ind in text_lower for ind in secondary_indicators):
+        return True
+    return bool(SECONDARY_REGEX.search(text))
 
 
 def is_primary_school(text):
@@ -553,10 +715,15 @@ def is_confirmed_primary_school(school_name, content, title=''):
     Considers the job TITLE as well as the school name — many primary posts
     (e.g. 助理小學學位教師 / APSM, 小學學位教師) state 小學 in the title even when
     the employer name or detail page does not literally contain 小學/primary.
-    Excludes jobs that clearly indicate secondary (中學/secondary) without any
-    primary indicator. Returns True if primary indicators are found in the
-    title, school name, OR content.
+    Excludes jobs whose title explicitly targets secondary (e.g. DSE, 中四至中六,
+    Sec Section) even when posted by a through-train (中小學) school.
+    Returns True if primary indicators are found in the title, school name, OR content.
     """
+    # If the job TITLE itself explicitly targets secondary (e.g. DSE / 中四至中六 /
+    # Sec Section) and does not mention primary, reject even for through-train schools.
+    if title and is_secondary_school(title) and not is_primary_school(title):
+        return False
+
     # Title is the strongest signal for APSM-style government/aided posts whose
     # employer name omits 小學, so check it together with the school name.
     name_text = f"{title} {school_name}".strip()
@@ -594,16 +761,39 @@ NON_TEACHING_KEYWORDS = [
 # Substitute/temporary teacher keywords to reject
 SUBSTITUTE_KEYWORDS = [
     '代課', '供替', '日薪代課', '短期代課',
-    'substitute', 'relief teacher', 'supply teacher',
+    'substitute', 'relief', 'supply',
 ]
+
+SUBSTITUTE_REGEX = re.compile(r'\b(?:substitute|relief|supply)\b', re.I)
+
+
+def is_substitute_role(title):
+    """Check if the job is a substitute / supply / relief teacher role."""
+    text = title or ''
+    for kw in ('代課', '供替', '日薪代課', '短期代課'):
+        if kw in text:
+            return True, kw
+    m_sub = SUBSTITUTE_REGEX.search(text)
+    if m_sub:
+        return True, m_sub.group(0).lower()
+    return False, None
 
 # Support / assistant (NON-degree) roles to reject.
 # The user wants APSM (助理小學學位教師, a registered degree teacher), NOT teaching
-# assistants / support teachers. These keywords are chosen so they do NOT match
-# the APSM title "助理小學學位教師" (it contains neither "教學助理" nor "助理教師").
+# assistants / support teachers / activity tutors. None of these match "助理小學學位教師".
 SUPPORT_ROLE_KEYWORDS = [
-    '教學助理', '助教', '助理教師', '支援教師', '支援老師', '學習支援', '副教師',
+    '教學助理', '教師助理', '課室助理', '課堂助理', '活動助理', '專科助理',
+    '助教', '助理教師', '副教師',
+    '活動導師', '英文導師', '英語導師',
     'teaching assistant', 'teacher assistant', 'associate teacher',
+    'classroom assistant', 'learning assistant',
+    'activity tutor', 'english tutor', 'language tutor',
+]
+
+# Support-teacher keywords that should be rejected UNLESS the posting is a combined
+# recruitment ad that also explicitly advertises a degree post (APSM / PSM / 學位教師).
+CONDITIONAL_SUPPORT_KEYWORDS = [
+    '支援教師', '支援老師', '學習支援', '教學支援',
     'support teacher', 'learning support',
 ]
 
@@ -612,22 +802,41 @@ SUPPORT_ROLE_KEYWORDS = [
 TEACHING_KEYWORDS = [
     '教師', '老師', 'teacher',
     '學位教師', '小學學位教師', '助理小學學位教師', 'APSM', 'GM', 'SGM', 'PSM',
-    '學位教師', '常額教師', '合約教師', '代課教師', '日薪代課'
+    '常額教師', '合約教師',
 ]
+
+DEGREE_POST_REGEX = re.compile(r'(?:助理小學學位教師|小學學位教師|\bapsm\b|\bpsm\b)', re.I)
 
 
 def is_support_role(title):
-    """Check if the job is a (non-degree) teaching-assistant / support role to reject."""
+    """Check if the job is a (non-degree) teaching-assistant / support / tutor role to reject."""
     text = (title or '').lower()
     for keyword in SUPPORT_ROLE_KEYWORDS:
         if keyword.lower() in text:
             return True, keyword
+    if re.search(r'\belta\b', text):
+        return True, 'ELTA'
+    # Reject support-teacher roles unless the ad also explicitly hires APSM/PSM degree posts
+    if not DEGREE_POST_REGEX.search(title or ''):
+        for keyword in CONDITIONAL_SUPPORT_KEYWORDS:
+            if keyword.lower() in text:
+                return True, keyword
     return False, None
 
-# Social service organization keywords to exclude
+# Social service organization, tutorial center, and non-HK employer keywords to exclude
 SOCIAL_SERVICE_KEYWORDS = [
     '服務處', '社會服務', '基督教服務', '社福', 'NGO', '非政府機構',
-    '服務中心', '福利會', '善會', '慈善', '社工服務'
+    '服務中心', '福利會', '善會', '慈善', '社工服務',
+]
+
+TUTORIAL_CENTER_KEYWORDS = [
+    '課程中心', '教育中心', '補習', '研習中心',
+    'tutorial', 'learning centre', 'learning center',
+]
+
+NON_HK_SCHOOL_KEYWORDS = [
+    '深圳市', '廣州市', '佛山', '珠海市', '中山市', '大灣區', '港澳子弟學校',
+    'shenzhen', 'guangzhou', 'foshan', 'zhuhai',
 ]
 
 # Special school keywords (for adding note)
@@ -638,19 +847,32 @@ SPECIAL_SCHOOL_KEYWORDS = [
 
 
 def is_social_service_org(school_name):
-    """Check if employer is a social service organization (not a school)"""
+    """Check if employer is a social service org, tutorial center, or non-HK school."""
     if not school_name:
         return True  # Reject if no school name
-    
+
+    school_lower = school_name.lower()
+
+    # Reject non-HK (Mainland) schools
+    for kw in NON_HK_SCHOOL_KEYWORDS:
+        if kw in school_lower:
+            return True
+
+    # Reject social service orgs
+    for kw in SOCIAL_SERVICE_KEYWORDS:
+        if kw.lower() in school_lower:
+            return True
+
+    # Reject tutorial / international course centres unless explicitly a primary school
+    is_explicit_primary = '小學' in school_name or 'primary school' in school_lower
+    if not is_explicit_primary:
+        for kw in TUTORIAL_CENTER_KEYWORDS:
+            if kw in school_lower:
+                return True
+
     # Must contain school-related keywords
     school_keywords = ['學校', '小學', 'primary', 'school', '小學部']
-    has_school_keyword = any(kw in school_name.lower() for kw in school_keywords)
-    
-    # Check for social service keywords
-    for kw in SOCIAL_SERVICE_KEYWORDS:
-        if kw in school_name:
-            return True  # It's a social service org
-    
+    has_school_keyword = any(kw in school_lower for kw in school_keywords)
     return not has_school_keyword  # Reject if no school keyword
 
 
@@ -744,53 +966,99 @@ OTHER_SUBJECTS = [
 ]
 
 
+# Word-boundary regex for short English subject abbreviations (PE, ICT, STEAM, etc.)
+OTHER_SUBJECT_ABBREV_REGEX = re.compile(
+    r'\b(?:pe|p\.e\.|ict|steam|stem|math|maths|music|science|visual arts|religious education)\b',
+    re.I,
+)
+
+# Medium-of-Instruction (MOI) phrases where "English" describes teaching language,
+# NOT the English language subject itself (e.g. "PE in English", "Maths using English as the MOI").
+MOI_PHRASE_REGEX = re.compile(
+    r'\btaught\s+in\s+english\b|'
+    r'\busing\s+english\s+as\s+(?:the\s+)?(?:moi|medium\s+of\s+instruction)\b|'
+    r'\benglish\s+as\s+(?:the\s+)?(?:moi|medium\s+of\s+instruction)\b|'
+    r'\bin\s+english\s+medium\b|'
+    r'\benglish[- ]medium\b|'
+    r'\bin\s+english\b',
+    re.I,
+)
+
+# Non-subject extracurricular activity titles that mention "English"
+NON_SUBJECT_ENGLISH_PHRASES = [
+    'english musical', 'english drama', 'director of english',
+    'english activity', 'english ambassador',
+]
+
+
 def is_english_subject(title, content=''):
     """
     Check if job is for English subject.
     
     Logic:
-    1. If title contains 英文/English → auto confirmed
-    2. If title has teaching keywords (學位教師/APSM/GM) but no subject mentioned → 
-       MUST check content and find English keywords to confirm
-    3. If content fetch fails or no English found → REJECT (must explicitly confirm English)
+    0. Reject NET (Native English Teacher) and extracurricular musical/drama roles.
+    1. Strip MOI phrases ("in English", "taught in English", "using English as the MOI");
+       if title still explicitly mentions English subject → auto confirmed.
+    2. If title has teaching keywords (學位教師/APSM/GM) and no other subject →
+       MUST check content and find explicit English-subject signals to confirm.
+    3. Otherwise REJECT.
     """
     if not title:
         return False, 'no_title'
 
-    # LEVEL 0: Reject NET (Native English Teacher) postings.
-    import re as _net_re
-    if _net_re.search(r'\bNET\b', title):
+    # LEVEL 0: Reject NET (Native English Teacher) postings (all hyphenation/word orders).
+    if re.search(r'\bNETs?\b', title):
+        return False, 'title_is_net_teacher'
+    _t_lower = title.lower()
+    if re.search(r'\bnative[- ]?(?:speaking[- ]?english|english[- ]?speaking)\b', _t_lower):
         return False, 'title_is_net_teacher'
     _net_phrases = [
-        'native speaking english teacher',
-        'native-speaking english teacher',
         'native english teacher',
-        '外籍英語教師',
-        '外籍英文教師',
-        '外籍英語老師',
-        '外籍英文老師',
+        '外籍英語',
+        '外籍英文',
+        '以英語為母語',
     ]
-    _t_lower = title.lower()
     for _ph in _net_phrases:
         if _ph in _t_lower:
             return False, 'title_is_net_teacher'
 
-    title_lower = title.lower()
+    # Reject extracurricular non-subject English roles (e.g. Director of English Musical)
+    for _ph in NON_SUBJECT_ENGLISH_PHRASES:
+        if _ph in _t_lower:
+            return False, 'non_subject_english_activity'
+
+    title_lower = _t_lower
+    title_no_moi = MOI_PHRASE_REGEX.sub(' ', title_lower)
+    had_moi_phrase = title_no_moi != title_lower
     content_lower = content.lower() if content else ''
-    
-    # LEVEL 1: Title explicitly mentions English → AUTO CONFIRMED
-    english_in_title = any(kw in title_lower for kw in ['english', '英文科', '英文教師', '英文老師', 'english teacher', '教英文', '任教英文'])
+
+    # LEVEL 1: Title explicitly mentions English as a subject (not merely MOI) → AUTO CONFIRMED
+    english_title_keywords = [
+        'english', '英文科', '英語科', '英文教師', '英文老師',
+        '英語教師', '英語老師', 'english teacher', '教英文', '任教英文',
+    ]
+    english_in_title = any(kw in title_no_moi for kw in english_title_keywords)
     if english_in_title:
         return True, 'title_has_english'
-    
-    # LEVEL 2: Title has teaching role but no specific subject → MUST CHECK CONTENT FOR ENGLISH
-    teaching_keywords = ['學位教師', 'apsm', 'gm', 'sgm', 'psm', '老師', '教師', 'teacher']
-    has_teaching_keyword = any(kw in title_lower for kw in teaching_keywords)
-    
+
     # Check if title mentions OTHER subjects (if so, it's not English)
-    has_other_subject = any(subj.lower() in title_lower for subj in OTHER_SUBJECTS)
-    
-    if has_teaching_keyword and not has_other_subject:
+    has_other_subject = (
+        any(subj.lower() in title_no_moi for subj in OTHER_SUBJECTS)
+        or bool(OTHER_SUBJECT_ABBREV_REGEX.search(title_no_moi))
+        or bool(re.search(r'\bIT\b', title))
+    )
+    if has_other_subject:
+        reason = 'moi_not_english_subject' if had_moi_phrase else 'title_has_other_subject'
+        return False, reason
+
+    # LEVEL 2: Title has teaching role but no specific subject → MUST CHECK CONTENT FOR ENGLISH
+    teaching_keywords = ['學位教師', 'apsm', 'sgm', 'psm', '老師', '教師', 'teacher']
+    has_teaching_keyword = (
+        any(kw in title_no_moi for kw in teaching_keywords)
+        or bool(re.search(r'\bgm\b', title_no_moi))
+    )
+
+    if has_teaching_keyword:
         # Check content for English - MUST find an EXPLICIT English-SUBJECT signal.
         # NOTE: a bare "english" / "英文" in the description is NOT enough — almost
         # every HK teaching post asks for "good command of English", which used to
@@ -807,16 +1075,10 @@ def is_english_subject(title, content=''):
             if content_has_english:
                 return True, 'content_has_english'
             else:
-                # Content exists but NO English found - REJECT
                 return False, 'content_no_english'
         else:
-            # Content fetch failed or empty - CANNOT confirm English, REJECT
             return False, 'content_failed_cannot_confirm_english'
-    
-    # LEVEL 3: Title has other subject → REJECT
-    if has_other_subject:
-        return False, 'title_has_other_subject'
-    
+
     return False, 'not_english_role'
 
 
@@ -881,63 +1143,53 @@ def fetch_job_details(url):
     return {'content': content, 'salary': salary}
 
 
+# Well-known DSS & Private primary schools whose names contain religious terms
+# (e.g. 聖 / 拔萃 / 救恩) and would otherwise be misclassified as 津貼小學.
+KNOWN_DSS_SCHOOLS = [
+    '聖保羅書院小學', "ST. PAUL'S COLLEGE PRIMARY",
+    '聖保羅男女中學附屬小學', "ST. PAUL'S CO-EDUCATIONAL COLLEGE PRIMARY",
+    '拔萃男書院附屬小學', "DIOCESAN BOYS' SCHOOL PRIMARY",
+    '英華小學', 'YING WA PRIMARY',
+    '保良局陳守仁小學', 'CAMOES TAN SIU LIN',
+    '保良局林文燦英文小學', 'LAM MAN CHAN ENGLISH',
+    '港大同學會小學', 'HKUGA PRIMARY',
+    '優才書院', '優才(楊殷有娣)書院', 'G.T. COLLEGE',
+    '福建中學附屬學校', 'FUKIEN SECONDARY SCHOOL AFFILIATED',
+    '王錦輝中小學', 'WONG KAM FAI',
+    '培基小學', 'STEWARDS POOI KEI',
+    '播道書院', 'EVANGEL COLLEGE',
+    '培僑書院', 'PUI KIU COLLEGE',
+    '嶺南大學香港同學會小學', 'LINGNAN UNIVERSITY ALUMNI',
+    '和富慈善基金李宗德小學', 'W F JOSEPH LEE',
+    '聖瑪加利男女英文中小學', "ST. MARGARET'S CO",
+    '真道書院', 'LOGOS ACADEMY',
+    '保良局陸慶濤小學', 'LUK HING TOO',
+    '播道會恩福', '基督教香港信義會宏信書院',
+]
+
+KNOWN_PRIVATE_SCHOOLS = [
+    '拔萃女小學', "DIOCESAN GIRLS' JUNIOR",
+    '拔萃小學', 'DIOCESAN PREPARATORY',
+    '聖方濟各英文小學', "ST. FRANCIS OF ASSISI'S ENGLISH",
+    '聖若瑟英文小學', "ST. JOSEPH'S ANGLO-CHINESE PRIMARY",
+    '救恩學校', 'KAU YAN SCHOOL',
+    '高主教書院小學部', 'RAIMONDI COLLEGE PRIMARY',
+    '聖類斯中學(小學部)', 'ST. LOUIS SCHOOL (PRIMARY',
+    '九龍真光中學(小學部)', 'KOWLOON TRUE LIGHT',
+    '香港真光中學小學部', 'TRUE LIGHT MIDDLE SCHOOL ( PRIMARY',
+    '聖嘉勒小學', "ST. CLARE'S PRIMARY",
+    '九龍靈光小學', 'EMMANUEL PRIMARY',
+    '德望小學', 'GOOD HOPE PRIMARY',
+    '民生書院小學', 'MUNSANG COLLEGE PRIMARY',
+    '九龍塘宣道小學', 'ALLIANCE PRIMARY SCHOOL, KOWLOON TONG',
+    '培正小學', 'PUI CHING PRIMARY',
+    '香港培道小學', 'POO TOI PRIMARY',
+]
+
+
 def search_school_info(school_name):
-    """
-    Determine school type and district from school name.
-    Uses naming patterns instead of web search for reliability.
-    """
-    # Get school type from name patterns
-    result = infer_school_info_from_name(school_name)
-    
-    # Try web search for district only (school type is already determined)
-    try:
-        import os
-        tavily_key = os.environ.get('TAVILY_API_KEY')
-        
-        if tavily_key:
-            search_query = f"{school_name} Hong Kong primary school district 地區"
-            
-            headers = {'Authorization': f'Bearer {tavily_key}'}
-            payload = {
-                'query': search_query,
-                'max_results': 3,
-                'include_answer': True
-            }
-            
-            resp = requests.post('https://api.tavily.com/search',
-                               headers=headers, json=payload, timeout=15)
-            
-            if resp.status_code == 200:
-                data = resp.json()
-                answer = data.get('answer', '').lower()
-                
-                # Extract district
-                district = None
-                district_patterns = [
-                    r'(中西區|灣仔區|東區|南區|油尖旺區|深水埗區|九龍城區|黃大仙區|觀塘區|荃灣區|屯門區|元朗區|北區|大埔區|西貢區|沙田區|葵青區|離島區)',
-                    r'(kwun tong|wong tai sin|kowloon city|sha tin|tuen mun|yuen long|tai po|sai kung|central|wan chai|eastern|southern|yau tsim mong|sham shui po|tsuen wan|kwai tsing|islands)',
-                ]
-                for pattern in district_patterns:
-                    match = re.search(pattern, answer, re.I)
-                    if match:
-                        district = match.group(1)
-                        break
-                
-                # District mapping
-                district_map = {
-                    'central': '中西區', 'wan chai': '灣仔區', 'eastern': '東區', 'southern': '南區',
-                    'yau tsim mong': '油尖旺區', 'sham shui po': '深水埗區', 'kowloon city': '九龍城區',
-                    'wong tai sin': '黃大仙區', 'kwun tong': '觀塘區', 'tsuen wan': '荃灣區',
-                    'tuen mun': '屯門區', 'yuen long': '元朗區', 'north': '北區', 'tai po': '大埔區',
-                    'sai kung': '西貢區', 'sha tin': '沙田區', 'kwai tsing': '葵青區', 'islands': '離島區'
-                }
-                if district and district.lower() in district_map:
-                    result['district'] = district_map[district.lower()]
-        
-    except Exception as e:
-        pass  # Silently fail, we already have the type from name
-    
-    return result
+    """Determine school type and district from school name (with cache + lookup + Tavily)."""
+    return infer_school_info_from_name(school_name)
 
 
 # Global cache for district lookups (loaded once)
@@ -951,86 +1203,116 @@ def get_district_cache():
     return _district_cache
 
 
+def lookup_district_from_name(school_name):
+    """Deterministic district lookup: exact school overrides first, then place/school dictionary."""
+    name_upper = (school_name or '').upper()
+    for keyword, dist in EXACT_SCHOOL_DISTRICT_OVERRIDES.items():
+        if keyword.upper() in name_upper:
+            return dist
+    for keyword, dist in SCHOOL_DISTRICT_LOOKUP.items():
+        if keyword.upper() in name_upper:
+            return dist
+    return None
+
+
 def infer_school_info_from_name(school_name):
     """
     Determine school type and district from school name.
-    First tries web search with caching, then falls back to hardcoded dictionary.
+    District priority: exact overrides -> cache -> local dictionary -> Tavily web search.
+    School type priority: 官立 -> 直資 -> 私立/國際 -> 津貼 (default).
     Returns dict with type_chinese and district.
     """
-    name = school_name.upper()
-    name_lower = school_name.lower()
-    
-    # Get cache
+    name = (school_name or '').upper()
+    name_lower = (school_name or '').lower()
+
     cache = get_district_cache()
-    
-    # Check cache first
-    if school_name in cache:
+
+    # 1. Exact school overrides take precedence even over stale cache entries
+    override_dist = None
+    for keyword, dist in EXACT_SCHOOL_DISTRICT_OVERRIDES.items():
+        if keyword.upper() in name:
+            override_dist = dist
+            break
+
+    if override_dist:
+        district = override_dist
+        print(f"      📖 學校對照表: {district}")
+    elif school_name in cache:
         district = cache[school_name]
         print(f"      📍 地區緩存: {district}")
     else:
-        # Try web search
-        district = None
-        web_district = search_web_for_district(school_name)
-        if web_district:
-            district = web_district
+        # 2. Local deterministic dictionary (place names & known schools)
+        dict_dist = lookup_district_from_name(school_name)
+        if dict_dist:
+            district = dict_dist
             cache[school_name] = district
             save_district_cache(cache)
-            print(f"      🔍 網上搜尋地區: {district}")
+            print(f"      📖 字典查找: {district}")
         else:
-            # Fallback to hardcoded dictionary
-            district = '未知地區'
-            for keyword, dist in SCHOOL_DISTRICT_LOOKUP.items():
-                if keyword.upper() in name:
-                    district = dist
-                    break
-            if district != '未知地區':
-                print(f"      📖 字典查找: {district}")
-    
-    # 1. Contains "官立" → 官立小學
-    if '官立' in name:
-        return {'type_chinese': '官立小學', 'district': district}
-    
-    # 2. Contains religious indicators → 津貼小學
-    religious_indicators = ['天主教', '聖', '基督教', '循道', '信義', '浸信', '佛教', '孔教', '伊斯蘭', '宣道']
-    for indicator in religious_indicators:
-        if indicator in name:
-            return {'type_chinese': '津貼小學', 'district': district}
-    
-    # 3. Contains "直資" → 直資小學
-    if '直資' in name or 'dss' in name_lower:
-        return {'type_chinese': '直資小學', 'district': district}
-    
-    # 4. Contains "私立/國際" → 私立小學
-    if '私立' in name or 'private' in name_lower or '國際' in name:
-        return {'type_chinese': '私立小學', 'district': district}
-    
-    # 5. Default → 津貼小學 (most HK primary schools are aided)
-    return {'type_chinese': '津貼小學', 'district': district}
+            # 3. Tavily web search fallback (only when local lookup has no match)
+            web_district = search_web_for_district(school_name)
+            if web_district:
+                district = web_district
+                cache[school_name] = district
+                save_district_cache(cache)
+                print(f"      🔍 網上搜尋地區: {district}")
+            else:
+                district = '未知地區'
+
+    # School type classification (specific types checked BEFORE generic religious/aided)
+    if '官立' in name or 'GOVERNMENT PRIMARY' in name:
+        school_type = '官立小學'
+    elif '直資' in name or 'dss' in name_lower or any(k.upper() in name for k in KNOWN_DSS_SCHOOLS):
+        school_type = '直資小學'
+    elif (
+        '私立' in name or 'private' in name_lower or '國際' in name
+        or 'international' in name_lower
+        or any(k.upper() in name for k in KNOWN_PRIVATE_SCHOOLS)
+    ):
+        school_type = '私立小學'
+    else:
+        school_type = '津貼小學'
+
+    return {'type_chinese': school_type, 'district': district}
 
 
-def load_sent_jobs():
-    """Load list of already sent job URLs"""
+def load_sent_jobs_list():
+    """Load ordered, deduplicated list of already sent job URLs."""
     try:
         if os.path.exists(SENT_JOBS_FILE):
             with open(SENT_JOBS_FILE, 'r', encoding='utf-8') as f:
-                return set(json.load(f))
+                data = json.load(f)
+                if isinstance(data, list):
+                    return list(dict.fromkeys(data))
     except Exception as e:
         print(f"   讀取已發送職位記錄錯誤: {e}")
-    return set()
+    return []
+
+
+def load_sent_jobs():
+    """Load set of already sent job URLs."""
+    return set(load_sent_jobs_list())
 
 
 def save_sent_jobs(sent_urls):
-    """Save list of sent job URLs"""
+    """Save ordered, deduplicated, size-capped list of sent job URLs (stable git diffs)."""
     try:
+        if isinstance(sent_urls, list):
+            ordered = list(dict.fromkeys(sent_urls))
+        else:
+            ordered = sorted(set(sent_urls))
+        if len(ordered) > MAX_SENT_JOBS:
+            ordered = ordered[-MAX_SENT_JOBS:]
         with open(SENT_JOBS_FILE, 'w', encoding='utf-8') as f:
-            json.dump(list(sent_urls), f, ensure_ascii=False, indent=2)
+            json.dump(ordered, f, ensure_ascii=False, indent=2)
+            f.write('\n')
     except Exception as e:
         print(f"   保存已發送職位記錄錯誤: {e}")
 
 
 def filter_jobs_by_date(jobs, hours=24):
-    """Filter jobs posted within the last N hours"""
-    cutoff = datetime.now() - timedelta(hours=hours)
+    """Filter jobs posted within the last N hours (HKT)."""
+    cutoff = hkt_now() - timedelta(hours=hours)
     return [job for job in jobs if job.get('posted_date') and job['posted_date'] >= cutoff]
 
 
@@ -1063,8 +1345,8 @@ def rank_jobs(jobs):
         job['score'] = score
         job['match_reasons'] = reasons
     
-    # Sort by score
-    jobs.sort(key=lambda x: x['score'], reverse=True)
+    # Sort by score, breaking ties deterministically by newest posted_date
+    jobs.sort(key=lambda x: (x['score'], x.get('posted_date') or datetime.min), reverse=True)
     
     # Prefer variety: take best job from each school first
     selected = []
@@ -1109,7 +1391,7 @@ def format_chinese_date(date_obj):
 
 def format_message(jobs, search_hours=24):
     """Format Telegram message in Traditional Chinese"""
-    today = datetime.now().strftime("%Y年%m月%d日")
+    today = hkt_now().strftime("%Y年%m月%d日")
     msg = f"<b>📚 小學英文科教師職位</b>\n<i>更新日期：{today}</i>\n"
     
     if search_hours is None:
@@ -1169,6 +1451,9 @@ def prefetch_details(jobs):
         for j in to_fetch:
             try:
                 _detail_cache[j['url']] = fetch_job_details(j['url'])
+            except SourceBlockedError as e:
+                print(f"   ⛔ 詳情頁被攔截，停止繼續抓取: {e}")
+                break
             except Exception as e:
                 print(f"   抓取失敗 {j['url']}: {e}")
                 _detail_cache[j['url']] = empty
@@ -1180,6 +1465,9 @@ def prefetch_details(jobs):
                 url = future_map[fut]
                 try:
                     _detail_cache[url] = fut.result()
+                except SourceBlockedError as e:
+                    print(f"   ⛔ 詳情頁被攔截: {e}")
+                    _detail_cache[url] = empty
                 except Exception as e:
                     print(f"   抓取失敗 {url}: {e}")
                     _detail_cache[url] = empty
@@ -1198,17 +1486,29 @@ def title_prescreen(job):
     so we don't waste rate-limited detail fetches on them. Returns a reason
     string, or None if the job needs its detail page to decide."""
     title = job['title']
+    school = job.get('school', '')
+
     is_support, kw = is_support_role(title)
     if is_support:
         return f'助理/支援職位 ({kw})'
-    sub = next((kw for kw in SUBSTITUTE_KEYWORDS if kw in title.lower()), None)
-    if sub:
+    is_sub, sub = is_substitute_role(title)
+    if is_sub:
         return f'代課職位 ({sub})'
-    name_text = f"{title} {job.get('school', '')}"
+    if is_secondary_school(title) and not is_primary_school(title):
+        return '非小學 (標題屬中學/DSE)'
+    name_text = f"{title} {school}"
     if is_secondary_school(name_text) and not is_primary_school(name_text):
         return '非小學'
+    if school and school != 'Unknown' and is_social_service_org(school):
+        return '非香港正規學校/機構'
     ok, reason = is_english_subject(title, '')
-    if not ok and reason in ('title_is_net_teacher', 'title_has_other_subject', 'not_english_role'):
+    if not ok and reason in (
+        'title_is_net_teacher',
+        'title_has_other_subject',
+        'moi_not_english_subject',
+        'non_subject_english_activity',
+        'not_english_role',
+    ):
         return f'非英文科 ({reason})'
     return None
 
@@ -1246,8 +1546,8 @@ def classify_jobs(jobs, sent_jobs):
             continue
 
         # Reject substitute / temporary teacher roles
-        _sub_match = next((kw for kw in SUBSTITUTE_KEYWORDS if kw in job['title'].lower()), None)
-        if _sub_match:
+        is_sub, _sub_match = is_substitute_role(job['title'])
+        if is_sub:
             reject(job_title, job['school'], f'代課職位 ({_sub_match})')
             continue
 
@@ -1295,27 +1595,32 @@ def fetch_listing_pages():
 def main():
     print("="*60)
     print("明報 JUMP 小學英文科教師職位搜尋")
-    print(f"開始時間: {datetime.now()}")
+    print(f"開始時間 (HKT): {hkt_now().strftime('%Y-%m-%d %H:%M:%S')}")
     print("="*60)
 
     # Daily guard: any number of redundant triggers (GitHub schedule, an external
     # cron hitting the API, etc.) result in at most ONE Telegram message per HKT
     # day. Pass FORCE_SEND=true (manual "force" dispatch) to bypass for testing.
     force = os.environ.get('FORCE_SEND', '').strip().lower() == 'true'
-    if not force and already_sent_today():
+    dry_run = os.environ.get('DRY_RUN', '').strip().lower() == 'true'
+    if not force and not dry_run and already_sent_today():
         print(f"⏭ 今日 ({hkt_today()}) 已經發送過，跳過。(force=true 可強制重發)")
         return
 
-    # 1. Fetch listing pages and pre-filter candidates
-    pages = fetch_listing_pages()
+    # 1. Fetch listing pages and pre-filter candidates (fail fast on 403/Cloudflare)
+    try:
+        pages = fetch_listing_pages()
+    except SourceBlockedError as e:
+        print(f"⛔ 源網站阻擋請求（快速終止，不重複重試 12 頁）: {e}")
+        handle_source_outage(str(e), dry_run=dry_run)
+        sys.exit(1)
+
     ok_pages = sum(1 for h in pages if h)
     if ok_pages == 0:
-        # Every page failed to load -> the source site (jump.mingpao.com) is
-        # unreachable, NOT "no jobs". Stay silent and DON'T mark today as sent,
-        # so the bot keeps retrying and auto-resumes once the site is back up.
-        print("⚠️ 所有頁面抓取失敗 — 源網站 jump.mingpao.com 連線失敗，"
-              "今次唔發送、唔記錄，稍後自動重試。")
-        return
+        reason = "所有列表頁面均無法連線 (jump.mingpao.com)"
+        print(f"⚠️ {reason} — 不標記今日已發送，以非零狀態碼退出以便追蹤。")
+        handle_source_outage(reason, dry_run=dry_run)
+        sys.exit(1)
 
     all_jobs = []
     for html in pages:
@@ -1342,8 +1647,9 @@ def main():
         unique_jobs.append(job)
     print(f"\n📊 初步匹配: {len(all_jobs)} 個 (去重後 {len(unique_jobs)} 個獨立職位)")
 
-    sent_jobs = load_sent_jobs()
-    print(f"   已發送職位記錄: {len(sent_jobs)} 個")
+    sent_jobs_list = load_sent_jobs_list()
+    sent_jobs = set(sent_jobs_list)
+    print(f"   已發送職位記錄: {len(sent_jobs_list)} 個")
 
     # 2. Title pre-screen (no network), then fetch detail pages only for jobs
     #    that still need their content to decide, then classify ONCE.
@@ -1379,8 +1685,9 @@ def main():
     #    falling back to all new verified jobs (incl. undated).
     selected = []
     search_hours = None
+    now_hkt = hkt_now()
     for hours in SEARCH_WINDOWS:
-        cutoff = datetime.now() - timedelta(hours=hours)
+        cutoff = now_hkt - timedelta(hours=hours)
         in_window = [j for j in new_verified if j.get('posted_date') and j['posted_date'] >= cutoff]
         print(f"📅 {hours}小時窗口: {len(in_window)} 個新職位")
         if len(in_window) >= MIN_JOBS:
@@ -1413,7 +1720,7 @@ def main():
 
     print(f"\n📤 發送 {len(top_jobs)} 個職位...")
     message = format_message(top_jobs, search_hours)
-    if os.environ.get('DRY_RUN', '').strip().lower() == 'true':
+    if dry_run:
         print("🧪 DRY_RUN：唔發送、唔記錄。訊息預覽：\n" + message)
         return
     result = send_telegram_message(message)
@@ -1422,15 +1729,17 @@ def main():
         print("✅ 發送成功!")
         # Only record genuinely new jobs as sent (top-ups are already recorded).
         for job in top_jobs:
-            if not job.get('already_sent'):
+            if not job.get('already_sent') and job['url'] not in sent_jobs:
                 sent_jobs.add(job['url'])
-        save_sent_jobs(sent_jobs)
+                sent_jobs_list.append(job['url'])
+        save_sent_jobs(sent_jobs_list)
         mark_sent_today()  # block other redundant scheduled runs today
-        print(f"   已保存新職位到記錄 (總計 {len(sent_jobs)} 個)")
+        print(f"   已保存新職位到記錄 (總計 {len(sent_jobs_list)} 個)")
     else:
         print(f"❌ 發送失敗: {result}")
+        sys.exit(1)
 
-    print(f"\n完成時間: {datetime.now()}")
+    print(f"\n完成時間 (HKT): {hkt_now().strftime('%Y-%m-%d %H:%M:%S')}")
     print("="*60)
 
 

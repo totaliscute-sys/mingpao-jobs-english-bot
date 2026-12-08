@@ -1,0 +1,31 @@
+name: Filter & Logic Tests
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'mingpao_jobs.py'
+      - 'test_filters.py'
+      - 'school_district_cache.json'
+      - 'requirements.txt'
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run offline filter and logic tests
+        run: python test_filters.py

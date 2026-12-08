@@ -23,25 +23,63 @@ on:
 permissions:
   contents: write
 
+# Prevent overlapping runs from sharing the same Surfshark WireGuard client key
+# simultaneously (which drops packets / hangs the tunnel) or racing on git push.
+concurrency:
+  group: mingpao-jobs-daily
+  cancel-in-progress: false
+
 jobs:
   run:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
 
+      # Fast exit before installing dependencies or bringing up VPN when today's
+      # digest has already been sent (saves runner minutes on redundant schedules).
+      - name: Check daily send guard
+        id: guard
+        env:
+          FORCE_SEND: ${{ github.event.inputs.force }}
+          DRY_RUN: ${{ github.event.inputs.dry_run }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from datetime import datetime, timedelta, timezone
+
+          force = os.environ.get('FORCE_SEND', '').strip().lower() == 'true'
+          dry_run = os.environ.get('DRY_RUN', '').strip().lower() == 'true'
+          today_hkt = datetime.now(timezone(timedelta(hours=8))).strftime('%Y-%m-%d')
+          already_sent = False
+          if os.path.exists('last_run.json'):
+              try:
+                  with open('last_run.json', encoding='utf-8') as f:
+                      already_sent = json.load(f).get('last_sent_date') == today_hkt
+              except Exception:
+                  pass
+          skip = (not force) and (not dry_run) and already_sent
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
+              out.write(f"skip={'true' if skip else 'false'}\n")
+          print(f"Daily guard: today_hkt={today_hkt}, already_sent={already_sent}, skip={skip}")
+          PY
+
       - name: Set up Python
+        if: steps.guard.outputs.skip != 'true'
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
       - name: Install dependencies
+        if: steps.guard.outputs.skip != 'true'
         run: pip install -r requirements.txt
 
       # jump.mingpao.com geo-blocks non-Hong Kong IPs, and GitHub runners are in
       # the US. Tunnel through Surfshark's Hong Kong WireGuard server so the
       # scraper egresses from an HK IP. Only the client PrivateKey is secret.
       - name: Connect Hong Kong VPN (Surfshark WireGuard)
+        if: steps.guard.outputs.skip != 'true'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq wireguard-tools
@@ -60,7 +98,9 @@ jobs:
           echo "VPN egress IP: $(curl -s --max-time 20 https://api.ipify.org || echo unknown)"
 
       - name: Run Mingpao scraper
+        if: steps.guard.outputs.skip != 'true'
         env:
+          PYTHONUNBUFFERED: '1'
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
@@ -69,13 +109,17 @@ jobs:
         run: python mingpao_jobs.py
 
       - name: Disconnect VPN
-        if: always()
+        if: always() && steps.guard.outputs.skip != 'true'
         run: sudo wg-quick down wg0 || true
 
       - name: Commit updated state files
+        if: always() && steps.guard.outputs.skip != 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add mingpao_sent_jobs.json school_district_cache.json last_run.json || true
-          git diff --staged --quiet || git commit -m "Update job state [skip ci]"
-          git push || true
+          if ! git diff --staged --quiet; then
+            git commit -m "Update job state [skip ci]"
+            git pull --rebase origin main || true
+            git push || true
+          fi
